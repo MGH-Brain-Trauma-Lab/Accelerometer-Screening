@@ -7,7 +7,6 @@ from moviepy.editor import *
 from datetime import datetime, timedelta
 import xml.etree.ElementTree as ET
 from pathlib import Path
-import shutil
 import sys
 import traceback
 import moviepy.config as cfg
@@ -44,8 +43,10 @@ class TeeLogger:
         sys.stderr = self.terminal_stderr
         self.log_file.close()
 
-# Global list to track errors
+# Global lists to track errors and processing results
 processing_errors = []
+processing_results = {}
+pig_edf_coverage = {}
 
 def add_error(error_type, item_name, error_message, traceback_str=None):
     """Add an error to the global error tracking list"""
@@ -57,6 +58,144 @@ def add_error(error_type, item_name, error_message, traceback_str=None):
     }
     processing_errors.append(error_info)
 
+def add_processing_result(pig_id, video_name, output_name, clip_count):
+    """Track successful processing results"""
+    if pig_id not in processing_results:
+        processing_results[pig_id] = {'videos': [], 'total_clips': 0}
+    
+    processing_results[pig_id]['videos'].append({
+        'video_name': video_name,
+        'output_name': output_name,
+        'clip_count': clip_count
+    })
+    processing_results[pig_id]['total_clips'] += clip_count
+
+def analyze_edf_coverage(pig_id, edf_files):
+    """Analyze EDF file coverage and store results"""
+    coverage_info = []
+    
+    for edf_path in edf_files:
+        try:
+            with pyedflib.EdfReader(edf_path) as edf:
+                start_time = datetime(edf.startdate_year, edf.startdate_month, edf.startdate_day,
+                                    edf.starttime_hour, edf.starttime_minute, edf.starttime_second)
+                duration = edf.file_duration
+                end_time = start_time + timedelta(seconds=duration)
+                
+                coverage_info.append({
+                    'file': Path(edf_path).name,
+                    'start': start_time,
+                    'end': end_time,
+                    'duration': duration
+                })
+        except Exception as e:
+            print(f"WARNING: Could not analyze EDF file {Path(edf_path).name}: {str(e)}")
+    
+    # Sort by start time
+    coverage_info.sort(key=lambda x: x['start'])
+    pig_edf_coverage[pig_id] = coverage_info
+
+def format_duration(seconds):
+    """Format duration in seconds to human readable format"""
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    remaining_seconds = int(seconds % 60)
+    return f"{hours}h {minutes}m {remaining_seconds}s"
+
+def generate_summary_file(output_dir):
+    """Generate comprehensive summary.txt file"""
+    summary_path = output_dir / "summary.txt"
+    
+    with open(summary_path, 'w') as f:
+        f.write("ACCELEROMETER-SEIZURE SCREENER PROCESSING SUMMARY\n")
+        f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+        f.write("=" * 65 + "\n\n")
+        
+        # Overall statistics
+        total_pigs = len(processing_results) + len([e for e in processing_errors if e['type'] in ['Missing EDF Files', 'Pig Processing Error']])
+        processed_pigs = len(processing_results)
+        total_videos = sum(len(data['videos']) for data in processing_results.values())
+        total_clips = sum(data['total_clips'] for data in processing_results.values())
+        
+        f.write("PROCESSING RESULTS:\n")
+        f.write("-" * 23 + "\n")
+        f.write(f"- Total pigs processed: {processed_pigs}/{total_pigs}\n")
+        f.write(f"- Total videos processed: {total_videos}\n")
+        f.write(f"- Total seizure candidate clips found: {total_clips}\n")
+        f.write(f"- Total errors: {len(processing_errors)}\n\n")
+        
+        # Per-pig processing summary
+        f.write("PIG PROCESSING SUMMARY:\n")
+        f.write("-" * 23 + "\n")
+        
+        for pig_id, data in processing_results.items():
+            f.write(f"Pig {pig_id}:\n")
+            f.write(f"  Videos processed: {len(data['videos'])} (success)\n")
+            f.write(f"  Total clips found: {data['total_clips']}\n")
+            
+            # EDF coverage information
+            if pig_id in pig_edf_coverage:
+                f.write("  EDF Coverage:\n")
+                coverage = pig_edf_coverage[pig_id]
+                total_duration = 0
+                
+                for i, edf_info in enumerate(coverage):
+                    f.write(f"    {edf_info['file']}: {edf_info['start'].strftime('%Y-%m-%d %H:%M:%S')} to ")
+                    f.write(f"{edf_info['end'].strftime('%Y-%m-%d %H:%M:%S')} ({format_duration(edf_info['duration'])})\n")
+                    total_duration += edf_info['duration']
+                
+                # Check for continuity
+                continuous = True
+                gaps = []
+                if len(coverage) > 1:
+                    for i in range(len(coverage) - 1):
+                        gap = (coverage[i+1]['start'] - coverage[i]['end']).total_seconds()
+                        if abs(gap) > 1:  # Allow 1 second tolerance
+                            continuous = False
+                            gaps.append(abs(gap))
+                
+                f.write(f"    Total coverage: {format_duration(total_duration)}")
+                if not continuous:
+                    gap_str = ", ".join([format_duration(gap) for gap in gaps])
+                    f.write(f" (non-continuous - gaps: {gap_str})")
+                else:
+                    f.write(" (continuous)")
+                f.write("\n")
+            
+            f.write("\n")
+        
+        # Failed pigs
+        failed_pigs = {}
+        for error in processing_errors:
+            if error['type'] in ['Missing EDF Files', 'Pig Processing Error']:
+                pig_name = error['item']
+                if pig_name not in failed_pigs:
+                    failed_pigs[pig_name] = []
+                failed_pigs[pig_name].append(error)
+        
+        for pig_name, errors in failed_pigs.items():
+            f.write(f"Pig {pig_name}:\n")
+            f.write("  Videos processed: 0 (failed)\n")
+            f.write(f"  Error: {errors[0]['message']}\n\n")
+        
+        # Error details
+        if processing_errors:
+            f.write("ERROR DETAILS:\n")
+            f.write("-" * 14 + "\n")
+            for i, error in enumerate(processing_errors, 1):
+                f.write(f"{i}. {error['type']}: {error['item']}\n")
+                f.write(f"   Error: {error['message']}\n")
+                if error['traceback']:
+                    f.write(f"   Traceback: {error['traceback']}\n")
+                f.write("\n")
+        
+        # Video processing details
+        f.write("VIDEO PROCESSING DETAILS:\n")
+        f.write("-" * 25 + "\n")
+        for pig_id, data in processing_results.items():
+            for video_info in data['videos']:
+                f.write(f"{video_info['output_name']}: {video_info['clip_count']} seizure candidate clips found\n")
+
 def print_error_summary():
     """Print summary of all errors encountered during processing"""
     if not processing_errors:
@@ -66,7 +205,8 @@ def print_error_summary():
         return
     
     print("\n" + "="*60)
-    print(f"ERROR SUMMARY: {len(processing_errors)} item(s) failed to process\nNOTE: Trimmed Video warnings can be ignored.")
+    print(f"PROCESSING COMPLETE: {len(processing_errors)} issue(s) encountered")
+    print("NOTE: Trimming warnings can be ignored.")
     print("="*60)
     
     for i, error in enumerate(processing_errors, 1):
@@ -112,42 +252,27 @@ def activity_filtering(id, data, args):
     print(f"Now processing pig {id}")
     
     try:
-        # create new directories for desired output
+        # Create simplified directory structure
         outputdir = Path(outputdir)
-        id_dir = outputdir / id
-        output_repeat = id_dir / outputdir.name # Alejandro asked for this folder
-        original_dir = output_repeat / "original_content"
-        processed_dir = output_repeat / "processed_content"
-        dir_list = [outputdir, id_dir, original_dir, processed_dir]
-
-        # don't make an output dir if copying is turned off
-        if args.no_copy: 
-            dir_list = [outputdir, id_dir, processed_dir]
-
-        # Create directories if they don't exist
-        for dir_path in dir_list:
-            dir_path.mkdir(parents=True, exist_ok=True)
+        pig_dir = outputdir / id
+        pig_dir.mkdir(parents=True, exist_ok=True)
 
         accelerometerPaths = data['edf_files']
-
-        # if no_copy (-c) is provided, skip copying the edf files
-        if not args.no_copy:
-            for accelerometerPath in accelerometerPaths:
-                try:
-                    shutil.copy2(accelerometerPath, original_dir / Path(accelerometerPath).name)
-                except Exception as e:
-                    error_msg = f"Failed to copy EDF file: {str(e)}"
-                    add_error("EDF Copy Error", Path(accelerometerPath).name, error_msg)
-                    print(f"WARNING: {error_msg}")
+        
+        # Analyze EDF coverage for this pig
+        analyze_edf_coverage(id, accelerometerPaths)
 
         # Process each video for this pig
         video_success_count = 0
         video_total_count = len(data['video_data'])
+        video_counter = 1  # Counter for numbering videos within pig folder
         
         for video_data in data['video_data']:
             try:
-                filter_video(video_data, accelerometerPaths, original_dir, processed_dir, args)
-                video_success_count += 1
+                result = filter_video(video_data, accelerometerPaths, pig_dir, args, video_counter)
+                if result:
+                    video_success_count += 1
+                    video_counter += 1  # Only increment if video was successfully processed
             except Exception as e:
                 video_name = Path(video_data['videoPath']).name
                 error_msg = f"Failed to process video: {str(e)}"
@@ -165,14 +290,16 @@ def activity_filtering(id, data, args):
         print(f"ERROR: {error_msg}")
         print(f"Skipping pig {id} and continuing with next pig...")
 
-def filter_video(video_data, accelerometerPaths, original_dir, processed_dir, args):
+def filter_video(video_data, accelerometerPaths, pig_dir, args, video_number):
     """Process a single video with enhanced error handling"""
     videoPath = video_data['videoPath']
     xmlPath = video_data['xmlPath']
     video_startTime_dt = video_data['video_startTime']
     
     video_name = Path(videoPath).name
-    print(f"  Processing video: {video_name}")
+    pig_id = pig_dir.name
+    
+    print(f"  Starting video: {video_name}")
 
     # convert from datetime to a 24h string since Rehan's code uses strings
     video_startTime = video_startTime_dt.strftime('%-m/%-d/%Y %H:%M:%S')
@@ -181,7 +308,7 @@ def filter_video(video_data, accelerometerPaths, original_dir, processed_dir, ar
     if args.video_file:
         if Path(args.video_file).name != Path(videoPath).name:
             print(f"    Skipping video: {video_name}, user only requested to process: {Path(args.video_file).name}")
-            return
+            return False
     
     videoFile = None
     accelerometer = None
@@ -192,14 +319,6 @@ def filter_video(video_data, accelerometerPaths, original_dir, processed_dir, ar
             videoFile = VideoFileClip(videoPath)
         except Exception as e:
             raise Exception(f"Failed to load video file: {str(e)}")
-
-        # if no_copy (-c) is provided, skip copying the files
-        if not args.no_copy:
-            try:
-                shutil.copy2(videoPath, original_dir / Path(videoPath).name) #save original video 
-                shutil.copy2(xmlPath, original_dir / Path(xmlPath).name) #save original corresponding xml
-            except Exception as e:
-                print(f"    WARNING: Failed to copy original files: {str(e)}")
         
         # Find overlapping EDF file and calculate processing window
         accelerometer = None
@@ -255,7 +374,7 @@ def filter_video(video_data, accelerometerPaths, original_dir, processed_dir, ar
                         if trimmed_end_seconds > 0:
                             warning_msg += f"    Trimmed from end: {trimmed_end_seconds:.1f} seconds\n"
                         
-                        print(f"    WARNING: {warning_msg}")
+                        print(f"    WARNING: Video trimmed to match EDF timeframe")
                         
                         # Store trimming info for error summary
                         trimming_info = {
@@ -302,8 +421,6 @@ def filter_video(video_data, accelerometerPaths, original_dir, processed_dir, ar
 
         # ----------------------- Beginning of Rehan's code (with error handling) -----------------------
 
-        text = "Seizure Candidate #"
-
         try:
             startClockTime = str(accelerometer.starttime_hour) + ":" + str(accelerometer.starttime_minute) + ":" + str(accelerometer.starttime_second)
             startClockDate = str(accelerometer.startdate_month) + "/" + str(accelerometer.startdate_day) + "/" + str(accelerometer.startdate_year)
@@ -332,21 +449,17 @@ def filter_video(video_data, accelerometerPaths, original_dir, processed_dir, ar
         except Exception as e:
             raise Exception(f"Failed to read accelerometer signal: {str(e)}")
 
+        clip_count = 0
+
         if sum(x) == 0:
             trimming_note = ""
             if trimming_info:
                 trimming_note = f" (processed {effective_video_duration:.1f}s of {trimming_info['original_duration']:.1f}s total)"
-            print(f"    No candidate clips found in video {video_name}{trimming_note} using channel {labels[ch]}.")
+            print(f"  Processing video: {video_name} - found 0 candidate clips{trimming_note}")
         else:
-            trimming_note = ""
-            if trimming_info:
-                trimming_note = f" (processed {effective_video_duration:.1f}s of {trimming_info['original_duration']:.1f}s total)"
-            print(f"    Candidate clips found in video {video_name}{trimming_note} using channel {labels[ch]}: ")
             try:
                 counter = 0
-                overlay = None
-                progress_text = TextClip(text, color="white")
-
+                
                 startClockTime = "0:0:0"
                 
                 if videoEDFsync < 0:
@@ -378,17 +491,8 @@ def filter_video(video_data, accelerometerPaths, original_dir, processed_dir, ar
                             
                         clipend = clock_add(startClockTime,forward_window)
 
-                        # Adjust clip times to account for video trimming
-                        if trimming_info:
-                            display_start_time = adjusted_video_start
-                        else:
-                            display_start_time = video_startTime
-                            
-                        print("      " + clock_add(clipstart, videoEDF_difference(display_start_time, display_start_time[:display_start_time.rfind(" ")] + " 0:0:0")) + " -- " + clock_add(clipend, videoEDF_difference(display_start_time, display_start_time[:display_start_time.rfind(" ")] + " 0:0:0")) )
-
                         counter+=1
-                        progress_text = TextClip(text + str(counter), fontsize=45, color="white")
-                        progress_text = progress_text.set_pos("center").set_duration(2)
+                        clip_count = counter
                         
                         # Create video clip with proper trimming
                         if trimming_info:
@@ -399,21 +503,41 @@ def filter_video(video_data, accelerometerPaths, original_dir, processed_dir, ar
                             # Use normal video section
                             video_clip = videoFile.subclip(clipstart, clipend)
                         
-                        overlay = CompositeVideoClip([video_clip, progress_text])
-                        clips.append(overlay)
+                        clips.append(video_clip)
                         #jumped past window
                         index += (window-1)
                     index+=1
 
+                trimming_note = ""
+                if trimming_info:
+                    trimming_note = f" (processed {effective_video_duration:.1f}s of {trimming_info['original_duration']:.1f}s total)"
+                print(f"  Processing video: {video_name} - found {clip_count} candidate clips{trimming_note}")
+
                 if clips:
                     try:
                         concatenate = concatenate_videoclips(clips)
-                        output_filename = f"seizure_candidates_{Path(accelerometerPath).stem}_{Path(videoPath).stem}.mp4"
+                        # Original naming convention with numbering at the beginning
+                        # Find the matching EDF file for this video
+                        matching_edf_path = None
+                        for accelerometerPath in accelerometerPaths:
+                            if accelerometer is not None:
+                                # Use the EDF file that we're actually using for processing
+                                matching_edf_path = accelerometerPath
+                                break
+                        
+                        if matching_edf_path is None:
+                            matching_edf_path = accelerometerPaths[0]  # Fallback
+                        
+                        output_filename = f"{video_number}_seizure_candidates_{Path(matching_edf_path).stem}_{Path(videoPath).stem}.mp4"
                         if trimming_info:
-                            output_filename = f"seizure_candidates_{Path(accelerometerPath).stem}_{Path(videoPath).stem}_trimmed.mp4"
-                        output_path = processed_dir / output_filename
-                        concatenate.write_videofile(str(output_path))
-                        print(f"    Successfully created: {output_filename}")
+                            output_filename = f"{video_number}_seizure_candidates_{Path(matching_edf_path).stem}_{Path(videoPath).stem}_trimmed.mp4"
+                        output_path = pig_dir / output_filename
+                        concatenate.write_videofile(str(output_path), verbose=False, logger=None)
+                        print(f"  Finished video: {video_name} -> {output_filename}")
+                        
+                        # Record successful processing
+                        add_processing_result(pig_id, video_name, output_filename, clip_count)
+                        
                     except Exception as e:
                         raise Exception(f"Failed to create output video: {str(e)}")
                         
@@ -421,6 +545,8 @@ def filter_video(video_data, accelerometerPaths, original_dir, processed_dir, ar
                 raise Exception(f"Failed during clip processing: {str(e)}")
 
         # ----------------------- end of Rehan's code (with error handling) -----------------------
+        
+        return True
         
     except Exception as e:
         # Re-raise the exception to be caught by the calling function
@@ -499,21 +625,16 @@ def main():
         default=None,
         help='Pig id if just one pig processing is desired. Must be the exact name. Ex: "99-036"')
     
-    parser.add_argument('-n', '--no-copy',
-        action='store_true',
-        default=True,
-        help='If used, no copies of original edf, video, or xml will be stored.  Will not create an \'Original Content\' folder')
-    
     parser.add_argument('-w', '--window-size',
         type=int,
         default=10,
-        help='Number of seconds to include before and after a high accleration event')
+        help='Number of seconds to include before and after a high acceleration event')
     
     args = parser.parse_args()
 
     logger = TeeLogger(Path(args.output_foldername) / "program_output.log") # saves all of the following terminal output
 
-    print("\n\nAccelerometor-Seizure Screener\nfrom Staley Lab @ MassGeneral\n-------------------------------\n\nauthors: Rehan Raiyyani and Marco Pretell\nlast updated: 11/15/24 with streamlining performed 2/14/25\nnote: only geared for bash shell + mp4 + 1Hz accelerometry\n")
+    print("\n\nAccelerometer-Seizure Screener\nfrom Staley Lab @ MassGeneral\n-------------------------------\n\nauthors: Rehan Raiyyani and Marco Pretell\nlast updated: 11/15/24 with streamlining performed 2/14/25\nnote: only geared for bash shell + mp4 + 1Hz accelerometry\n")
     print("For advanced technical problems,\nplease contact Rehan Raiyyani (rraiyyani@mgh.harvard.edu) or Marco Pretell (mpretell@mgh.harvard.edu)\n")
 
     assumptions = '''Requirements:
@@ -535,7 +656,7 @@ def main():
         print(f"\tVideo file: {args.video_file}")
     if args.pig_id:
         print(f"\tPig ID: {args.pig_id}")
-    print(f"\tWill original files be copied: {not args.no_copy}\n")
+    print(f"\tWindow size: {args.window_size} seconds\n")
 
     try:
         files = [os.path.join(args.experiment_foldername, f) for f in os.listdir(args.experiment_foldername)]
@@ -598,6 +719,13 @@ def main():
                 print(f"ERROR: {error_msg}")
         
         print(f"\nProcessing completed: {processed_pigs}/{total_pigs} pigs processed")
+        
+        # Generate summary file
+        try:
+            generate_summary_file(Path(args.output_foldername))
+            print(f"Summary file generated: {Path(args.output_foldername) / 'summary.txt'}")
+        except Exception as e:
+            print(f"WARNING: Failed to generate summary file: {str(e)}")
         
     except Exception as e:
         print(f"CRITICAL ERROR: {str(e)}")
